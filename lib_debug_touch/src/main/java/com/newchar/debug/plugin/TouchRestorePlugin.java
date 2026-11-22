@@ -219,7 +219,7 @@ public class TouchRestorePlugin extends ScreenDisplayPlugin {
         updateButtonState();
     }
 
-    /** 启动同时保存 MP4 与推送 H264 的实时录屏。 */
+    /** 启动实时推流（只推 H264 到 PC，不落盘 MP4）。 */
     private void startRealtimeStream() {
         if (mContainerView == null || mScreenStartButtonLocked || ScreenRecordManager.isRecording()) {
             return;
@@ -337,7 +337,7 @@ public class TouchRestorePlugin extends ScreenDisplayPlugin {
         }
         if (mStreamStartButton != null) {
             mStreamStartButton.setText(recording && ScreenRecordManager.isStreaming()
-                    ? "实时推流录屏已启动" : "启动实时推流录屏");
+                    ? "实时推流已启动" : "启动实时推流");
             mStreamStartButton.setTextColor(mScreenStartButtonLocked || recording ? Color.GRAY : Color.BLACK);
         }
         if (mScreenPauseButton != null) {

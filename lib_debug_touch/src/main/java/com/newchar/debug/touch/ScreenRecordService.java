@@ -94,6 +94,8 @@ public class ScreenRecordService extends Service {
     private static final int STREAM_PORT = 6667;
     private static final int STREAM_MAGIC = 0x4E435348;
     private static final long DRAIN_INTERVAL_MS = 10L;
+    /** 静止画面时编码器重复上一帧的间隔；与 scrcpy 的 repeat-previous-frame-after 保持一致。 */
+    private static final long REPEAT_PREVIOUS_FRAME_US = 100_000L;
 
     private static final int CAMERA_STREAM_PORT = 6668;
     private static final int CAMERA_STREAM_MAGIC = 0x4E434332; // "NCC2"，包含每帧方向元数据
@@ -111,6 +113,8 @@ public class ScreenRecordService extends Service {
     private boolean mMuxerStarted;
     private boolean mPaused;
     private H264StreamClient mStreamClient;
+    /** 桌面推流复用的帧缓冲；相机链路使用自己的 byte[]，两条流互不共享。 */
+    private byte[] mStreamFrameBytes = new byte[0];
     private StreamTransportConfig mScreenTransportConfig;
     private final Handler mRecordHandler = HandleWrapper.obtainAsyncHandler(message -> false);
 
@@ -305,16 +309,19 @@ public class ScreenRecordService extends Service {
             DisplayMetrics metrics = getResources().getDisplayMetrics();
             int width = ensureEven(metrics.widthPixels);
             int height = ensureEven(metrics.heightPixels);
-            mMuxer = new MediaMuxer(buildOutputFile().getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            // 推流会话（PC 实时预览）不落盘：编码帧只走 socket，
+            // 省掉每帧的 MP4 封装、buffer 拷贝与磁盘写，也避免留下无人使用的 mp4 文件。
+            if (ScreenRecordManager.isStreaming()) {
+                mStreamClient = createStreamClient(mScreenTransportConfig, STREAM_PORT, STREAM_MAGIC);
+            } else {
+                mMuxer = new MediaMuxer(buildOutputFile().getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            }
             mEncoder = createEncoder(width, height);
             mEncoderSurface = mEncoder.createInputSurface();
             mEncoder.start();
             mVirtualDisplay = mMediaProjection.createVirtualDisplay("TouchRestoreScreenRecord", width, height,
                     metrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     mEncoderSurface, null, mRecordHandler);
-            if (ScreenRecordManager.isStreaming()) {
-                mStreamClient = createStreamClient(mScreenTransportConfig, STREAM_PORT, STREAM_MAGIC);
-            }
             mPaused = false;
             ScreenRecordManager.setPaused(false);
             ScreenRecordManager.setRecording(true);
@@ -351,6 +358,9 @@ public class ScreenRecordService extends Service {
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        // 画面静止时输入 Surface 不再产生新帧，编码器会停发数据：PC 端既刷新不了画面，
+        // 也无法用「是否收到帧」判断链路健康。让编码器在 100ms 无新帧时重复上一帧。
+        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_US);
         MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         return encoder;
@@ -410,7 +420,7 @@ public class ScreenRecordService extends Service {
         mMuxerStarted = true;
     }
 
-    /** 复制当前编码帧，写 MP4 并按自定义帧协议推送到 PC。 */
+    /** 将当前编码帧按自定义帧协议推送到 PC，并按需写 MP4。 */
     private void writeEncodedBuffer(MediaCodec encoder, int index, MediaCodec.BufferInfo info) {
         ByteBuffer buffer = encoder.getOutputBuffer(index);
         if (buffer == null) {
@@ -421,10 +431,11 @@ public class ScreenRecordService extends Service {
             if (info.size > 0) {
                 buffer.position(info.offset);
                 buffer.limit(info.offset + info.size);
-                byte[] payload = new byte[info.size];
-                buffer.get(payload);
                 if (mStreamClient != null && !mPaused) {
-                    mStreamClient.send(payload, info.presentationTimeUs,
+                    // 桌面推流复用同一块 byte[]，避免每帧分配；相机链路持有自己的数组，互不影响。
+                    mStreamFrameBytes = ensureCapacity(mStreamFrameBytes, info.size);
+                    buffer.get(mStreamFrameBytes, 0, info.size);
+                    mStreamClient.send(mStreamFrameBytes, info.size, info.presentationTimeUs,
                             (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0,
                             (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, 0);
                 }
@@ -914,7 +925,7 @@ public class ScreenRecordService extends Service {
                 // toAnnexB 会识别两种格式：已是 Annex-B 原样返回，是 AVCC 则把每个长度前缀替换为起始码。
                 byte[] normalized = toAnnexB(payload);
                 if (mCameraStreamClient != null) {
-                    mCameraStreamClient.send(normalized, info.presentationTimeUs,
+                    mCameraStreamClient.send(normalized, normalized.length, info.presentationTimeUs,
                             (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0,
                             (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, mCameraPreviewRotation);
                 }
@@ -941,7 +952,7 @@ public class ScreenRecordService extends Service {
         byte[] config = new byte[sps.length + pps.length];
         System.arraycopy(sps, 0, config, 0, sps.length);
         System.arraycopy(pps, 0, config, sps.length, pps.length);
-        mCameraStreamClient.send(config, 0L, true, false, mCameraPreviewRotation);
+        mCameraStreamClient.send(config, config.length, 0L, true, false, mCameraPreviewRotation);
     }
 
     /** 复制 MediaFormat 内的 H264 codec config，并统一为 Annex-B 起始码格式。 */
@@ -1250,6 +1261,14 @@ public class ScreenRecordService extends Service {
         return value % 2 == 0 ? value : value - 1;
     }
 
+    /** 复用帧缓冲，仅在帧变大时扩容。 */
+    private static byte[] ensureCapacity(byte[] buffer, int length) {
+        if (buffer.length >= length) {
+            return buffer;
+        }
+        return new byte[Math.max(length, buffer.length * 2)];
+    }
+
     /** 执行资源释放操作并忽略已停止状态导致的异常。 */
     private static void runQuietly(Runnable action) {
         try {
@@ -1295,6 +1314,12 @@ public class ScreenRecordService extends Service {
         private long mNextConnectAt;
         private long mReconnectDelayMs = 1_000L;
         private boolean mConnecting;
+        /** 单帧写入耗时超过一帧间隔，判定为链路已跟不上（写阻塞）。 */
+        private static final long CONGESTED_WRITE_MS = 33L;
+        /** 拥塞时的丢帧节奏：每 3 帧丢 1 帧。 */
+        private static final int DROP_PERIOD = 3;
+        private boolean mCongested;
+        private int mDropCounter;
 
         /** 使用旧协议的 reverse-only 客户端，供尚未升级的设备端继续使用。 */
         H264StreamClient(int port, int magic) {
@@ -1316,18 +1341,42 @@ public class ScreenRecordService extends Service {
             mReconnectDelayMs = 1_000L;
         }
 
-        /** 发送一帧；连接不可用时仅跳过当前帧，不终止编码或 MediaProjection。 */
-        synchronized void send(byte[] payload, long ptsUs, boolean codecConfig, boolean keyFrame, int rotationDegrees) {
+        /**
+         * 发送一帧；连接不可用时仅跳过当前帧，不终止编码或 MediaProjection。
+         *
+         * payload 由调用方复用（桌面与相机各自持有独立数组），因此必须同时给出有效长度。
+         * 链路拥塞（写阻塞）时按 {@link #DROP_PERIOD} 丢 P 帧，避免编码器输出排队导致延迟持续累积。
+         * 丢帧会短暂破坏参考链，画面由 1s GOP 的下一个 IDR 自愈；关键帧与 codec config 永不丢弃。
+         */
+        synchronized void send(byte[] payload, int length, long ptsUs, boolean codecConfig, boolean keyFrame, int rotationDegrees) {
             mRotationDegrees = rotationDegrees;
-            if (codecConfig) mCodecConfig = mergeCodecConfig(mCodecConfig, payload);
+            if (codecConfig) mCodecConfig = mergeCodecConfig(mCodecConfig, Arrays.copyOf(payload, length));
+            if (mCongested && !codecConfig && !keyFrame && mDropCounter++ % DROP_PERIOD == DROP_PERIOD - 1) {
+                return;
+            }
             if (!ensureConnected()) return;
             try {
-                if (mNeedCodecConfig && mCodecConfig != null && !codecConfig) writeFrame(mCodecConfig, 0L, true, false);
-                writeFrame(payload, ptsUs, codecConfig, keyFrame);
+                if (mNeedCodecConfig && mCodecConfig != null && !codecConfig) {
+                    writeFrame(mCodecConfig, mCodecConfig.length, 0L, true, false);
+                }
+                long startedAt = System.nanoTime();
+                writeFrame(payload, length, ptsUs, codecConfig, keyFrame);
                 if (codecConfig || mCodecConfig != null) mNeedCodecConfig = false;
+                updateCongestion(System.nanoTime() - startedAt);
             } catch (Exception e) {
                 Log.w(TAG, "推流发送失败，将尝试切换或重连: " + e.getMessage());
                 onWriteFailure();
+            }
+        }
+
+        /** 用单帧写入耗时判断链路是否落后：超过一帧间隔进入拥塞，回落到半帧间隔以下才恢复。 */
+        private void updateCongestion(long elapsedNanos) {
+            long elapsedMs = elapsedNanos / 1_000_000L;
+            if (elapsedMs >= CONGESTED_WRITE_MS) {
+                mCongested = true;
+            } else if (elapsedMs <= CONGESTED_WRITE_MS / 2) {
+                mCongested = false;
+                mDropCounter = 0;
             }
         }
 
@@ -1342,10 +1391,10 @@ public class ScreenRecordService extends Service {
             return merged;
         }
 
-        /** 按 v1/v2 帧协议写入一个 H264 单元。 */
-        private void writeFrame(byte[] payload, long ptsUs, boolean codecConfig, boolean keyFrame) throws Exception {
+        /** 按 v1/v2 帧协议写入一个 H264 单元；缓冲为复用数组，长度由 length 指定。 */
+        private void writeFrame(byte[] payload, int length, long ptsUs, boolean codecConfig, boolean keyFrame) throws Exception {
             mOutput.writeInt(streamMagic);
-            mOutput.writeInt(payload.length);
+            mOutput.writeInt(length);
             mOutput.writeLong(ptsUs);
             if (mConfig.protocolVersion >= PROTOCOL_VERSION) {
                 mOutput.writeInt(mRotationDegrees);
@@ -1353,7 +1402,7 @@ public class ScreenRecordService extends Service {
             } else if (streamMagic == CAMERA_STREAM_MAGIC) {
                 mOutput.writeInt(mRotationDegrees);
             }
-            mOutput.write(payload);
+            mOutput.write(payload, 0, length);
             mOutput.flush();
         }
 
@@ -1381,6 +1430,8 @@ public class ScreenRecordService extends Service {
                 int port = transport == TRANSPORT_DIRECT ? config.directPort : config.reversePort;
                 Socket socket = new Socket();
                 socket.connect(new InetSocketAddress(host, port), 2_000);
+                // 逐帧推送不能等 Nagle 合包，否则每帧会被随机多压 0~40ms。
+                socket.setTcpNoDelay(true);
                 DataOutputStream output = new DataOutputStream(socket.getOutputStream());
                 writeHello(output, config, transport);
                 synchronized (this) {
