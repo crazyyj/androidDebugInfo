@@ -16,6 +16,9 @@ local.properties
 .workbuddy/
 .zcode/
 
+# Kotlin/JVM 模块输出目录（资源另有 src/jvmMain/resources 源目录）
+/app_debug_pc_tools/bin/
+
 
 # 备份文件
 *.bak
