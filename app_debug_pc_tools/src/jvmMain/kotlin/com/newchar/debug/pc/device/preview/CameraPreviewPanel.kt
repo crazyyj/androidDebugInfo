@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +54,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.Desktop
@@ -176,9 +178,24 @@ internal fun CameraPreviewPanel(
 
     val cameraServiceManager = remember(executor) { CameraServiceManager(executor) }
     val cameraStreamServer = remember(previewOwnerKey) { CameraStreamServer() }
+    val cameraFrameSlot = remember(previewOwnerKey) { LatestFrameSlot() }
     val streamCoordinator = remember(previewOwnerKey) { StreamSessionCoordinator() }
     val streamKey = remember(previewOwnerKey) { StreamSessionKey(previewOwnerKey, StreamKind.CAMERA) }
     val transportState by streamCoordinator.stateOf(streamKey).collectAsState()
+
+    // 解码线程只写入单槽，UI 在显示帧边界取走：渲染跟不上时中间帧直接丢弃，不排队积压。
+    LaunchedEffect(cameraFrameSlot) {
+        while (isActive) {
+            withFrameNanos { }
+            val latest = cameraFrameSlot.take() ?: continue
+            if (stoppingCamera) continue
+            currentFrame = latest
+            cameraMetrics = metricsAccumulator.recordDecodedFrame(latest.width, latest.height)
+            if (cameraState !is CameraPanelState.Streaming) {
+                cameraState = CameraPanelState.Streaming
+            }
+        }
+    }
 
     fun resolvePackage(): String =
         installedPackage ?: settingsStore.loadSync().cameraAppPackage.ifBlank { "com.newchar.debug.sample" }
@@ -190,6 +207,7 @@ internal fun CameraPreviewPanel(
         streamSession++
         cameraState = CameraPanelState.Idle
         currentFrame = null
+        cameraFrameSlot.clear()
         photoPath = null
         previewRotation = 0
         metricsAccumulator.reset()
@@ -225,6 +243,7 @@ internal fun CameraPreviewPanel(
         }
         cameraState = CameraPanelState.Connecting
         currentFrame = null
+        cameraFrameSlot.clear()
         previewRotation = 0
         metricsAccumulator.reset()
         cameraMetrics = CameraPreviewMetrics()
@@ -250,14 +269,7 @@ internal fun CameraPreviewPanel(
             runCatching {
                 cameraStreamServer.collectFrames(
                     onFrame = { frame ->
-                        scope.launch frameUpdate@{
-                            if (stoppingCamera || session != streamSession) return@frameUpdate
-                            currentFrame = frame
-                            cameraMetrics = metricsAccumulator.recordDecodedFrame(frame.width, frame.height)
-                            if (cameraState !is CameraPanelState.Streaming) {
-                                cameraState = CameraPanelState.Streaming
-                            }
-                        }
+                        cameraFrameSlot.offer(frame)
                     },
                     onError = { err ->
                         scope.launch {

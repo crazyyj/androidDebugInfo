@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -329,6 +330,7 @@ fun DevicePreviewWindow(
     val rawFrameStream = remember(adbTarget, executor) { AdbRawFrameStream(executor, adbTarget) }
     val adbH264Stream = remember(adbTarget, executor) { AdbScreenRecordStream(executor, adbTarget) }
     val appStreamServer = remember(previewOwnerKey) { AppStreamServer() }
+    val appFrameSlot = remember(previewOwnerKey) { LatestFrameSlot() }
     val streamCoordinator = remember(previewOwnerKey) { StreamSessionCoordinator() }
     val appStreamKey = remember(previewOwnerKey) { StreamSessionKey(previewOwnerKey, StreamKind.SCREEN) }
     val appTransportState by streamCoordinator.stateOf(appStreamKey).collectAsState()
@@ -475,8 +477,7 @@ fun DevicePreviewWindow(
         try {
             appStreamServer.collectFrames(
                 onFrame = { decodedFrame ->
-                    frame = decodedFrame
-                    errorText = null
+                    appFrameSlot.offer(decodedFrame)
                 },
                 onTransportChanged = { transport ->
                     streamCoordinator.dispatch(appStreamKey, StreamTransportEvent.FirstFrame(sessionId, transport, directHost))
@@ -499,6 +500,19 @@ fun DevicePreviewWindow(
         }
     }
 
+    // 解码线程只写入单槽，UI 在显示帧边界取走：渲染跟不上时中间帧直接丢弃，不排队积压。
+    LaunchedEffect(appFrameSlot, frameSource) {
+        if (frameSource != PreviewFrameSource.APP_H264) {
+            appFrameSlot.clear()
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            withFrameNanos { }
+            val latest = appFrameSlot.take() ?: continue
+            frame = latest
+            errorText = null
+        }
+    }
     Window(
         onCloseRequest = onCloseRequest,
         title = "预览 - ${device.displayName()}",
